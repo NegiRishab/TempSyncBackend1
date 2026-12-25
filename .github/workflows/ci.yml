@@ -1,26 +1,27 @@
 name: CI
 
 on:
-  pull_request:
-    branches: [main]
   push:
-    branches: [main, 'feature/**']
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
-  test-build-scan:
-    environment: producion
+  test-build-scan-publish:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       CI: 'true'
+      AWS_REGION: ap-southeast-2
+      AWS_ROLE_ARN: arn:aws:iam::307305050219:role/devsync-github-actions-ecr-push
+      ECR_REGISTRY: 307305050219.dkr.ecr.ap-southeast-2.amazonaws.com
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -31,51 +32,75 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
-      - name: Unit tests
+      - name: Run unit tests
         run: npm test -- --runInBand
       - name: Build application
         run: npm run build
-      - name: Build application image locally
-        run: docker build --pull --target app --tag local/app:ci .
+      - name: Build backend image
+        run: docker build --pull --target app --tag local/backend:ci .
       - name: Build matching migration image
-        run: docker build --target migrate --tag local/migrate:ci .
-      - name: Validate publishing configuration
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: |
-          test -n "$DOCKERHUB_USERNAME" || { echo 'Set the DOCKERHUB_USERNAME repository variable'; exit 1; }
-          test -n "$DOCKERHUB_TOKEN" || { echo 'Set the DOCKERHUB_TOKEN repository secret'; exit 1; }
-      - name: Log in to Docker Hub
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        run: docker build --pull --target migrate --tag local/migration:ci .
+      - name: Scan backend image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          username: ${{ vars.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Publish images
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
-          DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
+          image-ref: local/backend:ci
+          scanners: vuln
+          format: table
+          output: trivy-backend.txt
+          severity: HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: '1'
+      - name: Scan migration image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: local/migration:ci
+          scanners: vuln
+          format: table
+          output: trivy-migration.txt
+          severity: HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: '1'
+      - name: Save Trivy reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: trivy-backend-reports
+          path: trivy-*.txt
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Configure AWS credentials using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.2.1
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Log in to Amazon ECR
         run: |
           set -euo pipefail
-          namespace="${DOCKERHUB_NAMESPACE:-$DOCKERHUB_USERNAME}"
-          tag="sha-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          image="docker.io/$namespace/devsync-main:$tag"
-          docker tag local/app:ci "$image"
-          docker push "$image"
-          digest=$(docker image inspect "$image" --format '{{index .RepoDigests 0}}')
-          printf 'BACKEND_IMAGE=%s\n' "$digest" > release.env
-          migration="docker.io/$namespace/devsync-backend-migrate:$tag"
-          docker tag local/migrate:ci "$migration"
-          docker push "$migration"
-          migration_digest=$(docker image inspect "$migration" --format '{{index .RepoDigests 0}}')
-          printf 'BACKEND_MIGRATION_IMAGE=%s\n' "$migration_digest" >> release.env
-          printf 'COMMIT_SHA=%s\nIMAGE_TAG=%s\n' "$GITHUB_SHA" "$tag" >> release.env
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+      - name: Publish backend and migration images to ECR
+        env:
+          IMAGE_TAG: sha-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          backend_image="$ECR_REGISTRY/devsync-backend:$IMAGE_TAG"
+          migration_image="$ECR_REGISTRY/devsync-migration:$IMAGE_TAG"
+
+          docker tag local/backend:ci "$backend_image"
+          docker push "$backend_image"
+          backend_digest=$(docker image inspect "$backend_image" --format '{{index .RepoDigests 0}}')
+
+          docker tag local/migration:ci "$migration_image"
+          docker push "$migration_image"
+          migration_digest=$(docker image inspect "$migration_image" --format '{{index .RepoDigests 0}}')
+
+          {
+            printf 'BACKEND_IMAGE=%s\n' "$backend_digest"
+            printf 'BACKEND_MIGRATION_IMAGE=%s\n' "$migration_digest"
+            printf 'COMMIT_SHA=%s\nIMAGE_TAG=%s\n' "$GITHUB_SHA" "$IMAGE_TAG"
+          } > release.env
           cat release.env >> "$GITHUB_STEP_SUMMARY"
-      - name: Save deployment references for Jenkins
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Save immutable release references
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-backend-${{ github.sha }}
