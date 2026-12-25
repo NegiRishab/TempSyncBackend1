@@ -1,89 +1,65 @@
-# GitHub Actions CI and Jenkins deployment
+# Backend CI pipeline
 
-Each app repository owns `.github/workflows/ci.yml`.
-Pull requests to main, feature/** pushes, and manual runs test and build.
-Only a push to main publishes images, after all checks pass.
-Jenkins owns deployment; CI does not access production databases or run migrations.
-The old backend Render deployment workflow has been removed.
+This repository uses GitHub Actions for continuous integration and publishes
+container images to Amazon ECR. Application source code and Docker build
+definitions are unchanged by this CI configuration update.
 
-## Configure each GitHub repository
+## Workflow
 
-Under Settings -> Secrets and variables -> Actions, add:
+- Runs on pushes to `main` and manual `workflow_dispatch`.
+- Installs dependencies with `npm ci`.
+- Runs the repository's existing unit tests.
+- Builds the application Docker image.
+- Scans the built image with Trivy for HIGH and CRITICAL vulnerabilities.
+- Authenticates to AWS using GitHub OIDC (short-lived credentials).
+- Pushes the already-scanned image to its dedicated ECR repository.
+- Publishes the immutable image digest and commit metadata as a 30-day
+  GitHub Actions artifact.
 
-| Type | Name | Value |
-|---|---|---|
-| Variable | DOCKERHUB_USERNAME | Docker Hub login username |
-| Variable (optional) | DOCKERHUB_NAMESPACE | Docker Hub organization; defaults to username |
-| Secret | DOCKERHUB_TOKEN | Docker Hub access token with permission to push these repositories |
+## Backend migration image
 
-Create Docker Hub repositories in that namespace:
-- devsync-frontend
-- devsync-main
-- devsync-backend-migrate
-- devsync-chat
+The backend workflow also builds the Dockerfile's `migrate` target and scans
+it with Trivy. After both backend and migration image scans pass, it publishes
+both images to ECR using the same unique commit/run tag:
 
-No DB_URL, JWT_SECRET, email, or Cloudinary secrets belong in these CI jobs.
-Tests use mocks/test-only values. VITE_API_URL=/api and VITE_CHAT_URL=/chat
-are public build defaults, not secrets. Never put secrets in VITE_* variables.
-Configure branch protection to require the CI test-build-scan check before merging.
-The existing job ID is retained for compatibility; vulnerability scanning is disabled.
-Actions are pinned to commits; review and update pins as releases change.
+- `devsync-backend`
+- `devsync-migration`
 
-## Build and release behavior
+The release artifact contains both immutable digest references:
+`BACKEND_IMAGE` and `BACKEND_MIGRATION_IMAGE`. A backend release must use
+the matching migration image. The CI workflow builds and publishes the migration
+image; it does not execute database migrations. The GitOps deployment stage will
+run the migration image as a Kubernetes Job before the matching backend rollout.
 
-CI builds linux/amd64 images on an x86 runner. Use an x86 EC2 instance for this
-phase; ARM/Graviton requires a separate build strategy.
-Frontend tests cover proxy socket endpoints; chat tests cover JWT verification;
-backend runs the existing Jest suite. These are unit checks, not end-to-end tests.
 
-The exact locally built images are tagged and pushed, without rebuilding.
-Tags include the commit SHA, workflow run ID, and attempt so a rerun gets a new tag.
-A successful publishing run produces a `release-<service>-<sha>` artifact containing
-`release.env` with the immutable image digest, commit and tag. Backend includes the
-matching migration image digest. No `latest` tag is published.
-If either backend image fails to publish, there is no completed release artifact;
-do not deploy a partial backend release just because an image exists in Docker Hub.
+## ECR configuration
 
-## Jenkins and environment variables
+- AWS account: `307305050219`
+- Region: `ap-southeast-2`
+- Registry: `307305050219.dkr.ecr.ap-southeast-2.amazonaws.com`
+- Repository: `devsync-backend`, `devsync-migration`
+- Image tags: `sha-<commit>-<run-id>-<attempt>`
+- ECR tags are immutable; each workflow attempt receives a unique tag.
+- ECR scan-on-push is also enabled by Terraform.
 
-On the deployment server, keep two separate files outside Git:
+No Docker Hub username, Docker Hub token, AWS access key, or runtime application
+secret is required in GitHub repository secrets. The workflow assumes the
+IAM role `arn:aws:iam::307305050219:role/devsync-github-actions-ecr-push`
+through GitHub's OIDC provider.
 
-- `/opt/devsync/runtime.env`: DB_URL, REDIS_URL, MONGO_URI, JWT_SECRET,
-  FRONTEND_URL, PUBLIC_FRONTEND_URL, email and Cloudinary credentials, etc.
-  Restrict permissions to the deployment account (for example chmod 600).
-- `/opt/devsync/release.env`: FRONTEND_IMAGE, BACKEND_IMAGE, CHAT_IMAGE,
-  BACKEND_MIGRATION_IMAGE as registry@sha256 references for the whole stack.
+## AWS prerequisite
 
-Jenkins merges only the selected service's references from a successful CI artifact
-into the server release record. It must retain the other services' current references
-and save the previous full record for rollback. Do not overwrite the entire release
-record with a single service artifact. Artifacts expire after 30 days; persist approved
-release history on the deployment side.
+The ECR Terraform root must be applied before running the publishing workflow.
+It creates the ECR repositories, GitHub OIDC provider, and IAM role. The IAM
+trust policy must allow this repository's exact `main` branch subject.
+The first workflow run will fail at AWS authentication or ECR push if those
+resources have not yet been created.
 
-Jenkins credentials hold deployment access and a pull-only registry token if private
-images are used. CI holds the push token. Runtime secrets stay on the server (or a
-secret manager), never inside images or release artifacts.
+## Release output
 
-The deployment Compose file must use `image: ${BACKEND_IMAGE}` etc., not `build:`.
-For Compose variable interpolation, deployment would use:
+A successful main-branch run uploads a `release-<service>-<commit>` artifact
+containing `release.env`. The image values are immutable ECR digest references,
+not mutable tags. The artifact is a CI handoff; it does not itself deploy to EKS.
 
-```bash
-docker compose --env-file /opt/devsync/runtime.env \
-  --env-file /opt/devsync/release.env -f compose.prod.yml up -d --no-deps backend
-```
-
-The production Compose file must explicitly pass each needed variable through
-`environment:` or a service `env_file:`. CLI `--env-file` alone does not inject every
-variable into containers. Keep internal URLs such as http://chat:4000 and
-http://backend:5000; public origins point at the server/domain.
-
-## Next deployment step
-
-The current root Compose remains the local build setup. Production Compose and the
-Jenkins deployment job are not implemented by this CI change. Jenkins must pull the
-selected images, run the backend migration image before a backend release, update
-only the selected service, check health, and record/rollback releases.
-No Jenkins webhook is enabled yet; configure the CI-to-Jenkins trigger once the job
-and authenticated endpoint exist. For now the release artifact is the handoff.
-
-Reference: https://docs.docker.com/guides/gha/
+The GitOps repository's Helm values and Argo CD handle deployment separately.
+The deployment stage will consume the approved image references in a later step.
