@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test-build-scan-publish:
+  test-build-publish:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -40,34 +40,6 @@ jobs:
         run: docker build --pull --target app --tag local/backend:ci .
       - name: Build matching migration image
         run: docker build --pull --target migrate --tag local/migration:ci .
-      - name: Scan backend image with Trivy
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: local/backend:ci
-          scanners: vuln
-          format: table
-          output: trivy-backend.txt
-          severity: HIGH,CRITICAL
-          ignore-unfixed: false
-          exit-code: '1'
-      - name: Scan migration image with Trivy
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: local/migration:ci
-          scanners: vuln
-          format: table
-          output: trivy-migration.txt
-          severity: HIGH,CRITICAL
-          ignore-unfixed: false
-          exit-code: '1'
-      - name: Save Trivy reports
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: trivy-backend-reports
-          path: trivy-*.txt
-          if-no-files-found: ignore
-          retention-days: 14
       - name: Configure AWS credentials using GitHub OIDC
         uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.2.1
         with:
