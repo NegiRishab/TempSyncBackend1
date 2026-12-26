@@ -28,6 +28,7 @@ import { CloudinaryModule } from "./controllers/cloudinary/cloudinary.module";
         const dbOptions: DataSourceOptions = {
           type: "postgres",
           url: configService.get<string>("DB_URL"),
+          
           synchronize: false,
           logging: configService.get<string>("DB_LOGGING") === "true",
           ssl: isLocal
